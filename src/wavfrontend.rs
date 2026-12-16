@@ -1,4 +1,4 @@
-use std::{ffi::CStr, fs::File};
+use std::fs::File;
 
 use kaldi_fbank_rust_kautism::{
     FbankOptions, FrameExtractionOptions, MelBanksOptions, OnlineFbank,
@@ -104,7 +104,7 @@ impl WavFrontend {
     /// # Example
     ///
     /// ```
-    /// use wavfrontend::{WavFrontend, WavFrontendConfig};
+    /// use sensevoice_rs::wavfrontend::{WavFrontend, WavFrontendConfig};
     ///
     /// let config = WavFrontendConfig::default();
     /// let frontend = WavFrontend::new(config).expect("Failed to initialize WavFrontend");
@@ -141,14 +141,14 @@ impl WavFrontend {
     fn load_cmvn(path: &str) -> Result<(Array1<f32>, Array1<f32>), Box<dyn std::error::Error>> {
         let file = File::open(path)?;
         let reader = std::io::BufReader::new(file);
-        let mut lines = std::io::BufRead::lines(reader);
+        let lines = std::io::BufRead::lines(reader);
 
         let mut means = Vec::new();
         let mut vars = Vec::new();
         let mut is_means = false;
         let mut is_vars = false;
 
-        while let Some(line) = lines.next() {
+        for line in lines {
             let line = line?;
             let parts: Vec<&str> = line.split_whitespace().collect();
 
@@ -198,10 +198,10 @@ impl WavFrontend {
         // 創建 FbankOptions，與 Python 版本一致
         let opt = FbankOptions {
             frame_opts: FrameExtractionOptions {
-                samp_freq: self.config.sample_rate as f32, // 16000 Hz
-                window_type: CStr::from_bytes_with_nul(b"hamming\0").unwrap().as_ptr(), // "hamming"
-                dither: 0.0,                               // 無抖動
-                frame_shift_ms: self.config.frame_shift_ms, // 10.0 ms
+                samp_freq: self.config.sample_rate as f32,    // 16000 Hz
+                window_type: c"hamming".as_ptr(),             // "hamming"
+                dither: 0.0,                                  // 無抖動
+                frame_shift_ms: self.config.frame_shift_ms,   // 10.0 ms
                 frame_length_ms: self.config.frame_length_ms, // 25.0 ms
                 snip_edges: true,
                 ..Default::default()
@@ -309,7 +309,7 @@ impl WavFrontend {
             let (frames, dim) = feats.dim();
             let means_expanded = means.broadcast((frames, dim)).unwrap();
             let vars_expanded = vars.broadcast((frames, dim)).unwrap();
-            (feats + &means_expanded) * &vars_expanded
+            (feats + &means_expanded) * vars_expanded
         } else {
             feats.to_owned()
         }
@@ -334,7 +334,7 @@ impl WavFrontend {
     /// # Example
     ///
     /// ```
-    /// use wavfrontend::{WavFrontend, WavFrontendConfig};
+    /// use sensevoice_rs::wavfrontend::{WavFrontend, WavFrontendConfig};
     ///
     /// let config = WavFrontendConfig::default();
     /// let frontend = WavFrontend::new(config).expect("Failed to initialize");
