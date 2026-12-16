@@ -19,6 +19,10 @@
   advisories for zip, rustls, rustls-webpki, openssl, rand and cookie in `Cargo.lock`.
 - The dependency tree now needs Rust 1.95 or newer.
 
+- **Publish workflow**: `.github/workflows/publish.yml` publishes to crates.io from `master`
+  when the version in `Cargo.toml` is not on crates.io yet, using crates.io Trusted Publishing
+  (no token stored). It can also be started by hand.
+
 ### Fixed
 
 - The `stream` example declares `required-features = ["stream"]`, so `cargo build --examples`
