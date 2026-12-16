@@ -53,10 +53,9 @@ impl MultiHeadedAttentionSanm {
             },
             vb.pp("fsmn_block"),
         )?;
-        let mut left_padding = (KERNEL_SIZE - 1) / 2;
-        if SANM_SHIFT > 0 {
-            left_padding += SANM_SHIFT;
-        }
+        // SenseVoiceSmall uses no SANM shift; the offset is added unconditionally
+        // (a zero shift adds nothing) so the padding still follows the constant.
+        let left_padding = (KERNEL_SIZE - 1) / 2 + SANM_SHIFT;
         let right_padding = KERNEL_SIZE - 1 - left_padding;
         let scaling = (head_dim as f64).powf(-0.5);
         Ok(Self {
@@ -215,7 +214,7 @@ impl SenseVoicePtEncoder {
         let positions =
             Tensor::arange(1f32, (seq_len + 1) as f32, &self.device)?.reshape((seq_len, 1))?;
         let dims = Tensor::arange(0f32, half_dim as f32, &self.device)?;
-        let log_timescale = (10_000f64.ln() / ((half_dim as f64) - 1.0)) as f64;
+        let log_timescale = 10_000f64.ln() / ((half_dim as f64) - 1.0);
         let inv_timescales = dims.affine(-log_timescale, 0.0)?.exp()?.unsqueeze(0)?;
         let angle = positions.broadcast_mul(&inv_timescales)?;
         let pe = Tensor::cat(&[&angle.sin()?, &angle.cos()?], 1)?;

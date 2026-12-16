@@ -5,9 +5,13 @@ pub mod wavfrontend;
 
 use core::fmt;
 #[cfg(feature = "rknpu")]
-use std::{fs::File, io::BufReader};
+use std::{
+    fs::File,
+    io::BufReader,
+    sync::{Mutex, PoisonError},
+};
 
-use hf_hub::api::sync::Api;
+use hf_hub::HFClientSync;
 use hound::WavReader;
 #[cfg(feature = "rknpu")]
 use ndarray::Axis;
@@ -320,9 +324,12 @@ pub struct SenseVoiceSmall {
     n_seq: usize,
     spp: SentencePieceProcessor,
 
-    // RKNN specific fields
+    // RKNN specific fields.
+    // rknn-rs 0.3 makes `Rknn` `Send` but not `Sync`, and every call that drives the
+    // runtime takes `&mut self`. The mutex keeps `SenseVoiceSmall` shareable between
+    // threads (`&self` inference) while only one thread at a time uses the NPU context.
     #[cfg(feature = "rknpu")]
-    rknn: Option<Rknn>,
+    rknn: Option<Mutex<Rknn>>,
     #[cfg(feature = "rknpu")]
     embedding: Option<ndarray::Array2<f32>>,
 
@@ -357,17 +364,16 @@ impl SenseVoiceSmall {
     pub fn init(vadconfig: VadConfig) -> Result<Self, Box<dyn std::error::Error>> {
         #[cfg(feature = "rknpu")]
         {
-            // RKNN Path
-            let model_path = "happyme531/SenseVoiceSmall-RKNN2";
-
-            let api = Api::new().unwrap();
-            let repo = api.model(model_path.to_string());
+            // RKNN model: happyme531/SenseVoiceSmall-RKNN2
+            let api = HFClientSync::new()?;
+            let repo = api.model("happyme531", "SenseVoiceSmall-RKNN2");
+            let get = |name: &str| repo.download_file().filename(name).send();
 
             // FSMN VAD files removed
-            let embedding_path = repo.get("embedding.npy")?;
-            let rknn_path = repo.get("sense-voice-encoder.rknn")?;
-            let sentence_path = repo.get("chn_jpn_yue_eng_ko_spectok.bpe.model")?;
-            let am_path = repo.get("am.mvn")?;
+            let embedding_path = get("embedding.npy")?;
+            let rknn_path = get("sense-voice-encoder.rknn")?;
+            let sentence_path = get("chn_jpn_yue_eng_ko_spectok.bpe.model")?;
+            let am_path = get("am.mvn")?;
 
             let config = SenseVoiceConfig {
                 model_path: rknn_path,
@@ -380,7 +386,7 @@ impl SenseVoiceSmall {
             let embedding: Array2<f32> = Array2::read_npy(embedding_reader)?;
             assert_eq!(embedding.shape()[1], 560, "Embedding dimension must be 560");
 
-            let rknn = Rknn::rknn_init(config.model_path)?;
+            let rknn = Rknn::new(config.model_path)?;
             let spp = SentencePieceProcessor::open(config.tokenizer_path)?;
 
             let n_seq = 171;
@@ -408,7 +414,7 @@ impl SenseVoiceSmall {
                 asr_frontend,
                 n_seq,
                 spp,
-                rknn: Some(rknn),
+                rknn: Some(Mutex::new(rknn)),
                 embedding: Some(embedding),
                 candle_pt_asr: None,
                 vad_config: vadconfig,
@@ -428,13 +434,14 @@ impl SenseVoiceSmall {
     pub fn init_official_model_pt(
         vadconfig: VadConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let api = Api::new().unwrap();
-        let repo = api.model("FunAudioLLM/SenseVoiceSmall".to_owned());
+        let api = HFClientSync::new()?;
+        let repo = api.model("FunAudioLLM", "SenseVoiceSmall");
+        let get = |name: &str| repo.download_file().filename(name).send();
 
         let config = SenseVoiceConfig {
-            model_path: repo.get("model.pt")?,
-            tokenizer_path: repo.get("chn_jpn_yue_eng_ko_spectok.bpe.model")?,
-            cmvn_path: Some(repo.get("am.mvn")?),
+            model_path: get("model.pt")?,
+            tokenizer_path: get("chn_jpn_yue_eng_ko_spectok.bpe.model")?,
+            cmvn_path: Some(get("am.mvn")?),
         };
 
         Self::init_with_config(config, vadconfig)
@@ -460,7 +467,7 @@ impl SenseVoiceSmall {
             let is_rknn_model = config
                 .model_path
                 .extension()
-                .map_or(false, |ext| ext == "rknn");
+                .is_some_and(|ext| ext == "rknn");
             if is_rknn_model {
                 return Err("Manual loading of RKNN models via init_with_config is not fully supported yet (missing embedding path). Use init() for default RKNN model.".into());
             }
@@ -533,7 +540,7 @@ impl SenseVoiceSmall {
         let mut padded_content = content.clone();
         let remainder = padded_content.len() % chunk_size;
         if remainder != 0 {
-            padded_content.extend(std::iter::repeat(0).take(chunk_size - remainder));
+            padded_content.extend(std::iter::repeat_n(0, chunk_size - remainder));
         }
 
         for chunk in padded_content.chunks_exact(chunk_size) {
@@ -590,17 +597,30 @@ impl SenseVoiceSmall {
             {
                 if let Some(rknn) = &self.rknn {
                     // 準備 RKNN 輸入
-                    self.prepare_rknn_input_advanced(&audio_feats, 0, false)?;
-                    rknn.run()?;
-                    let asr_output = rknn.outputs_get::<f32>()?;
-                    let asr_text = self.decode_asr_output(&asr_output)?;
+                    let input = self.prepare_rknn_input_advanced(&audio_feats, 0, false)?;
+                    let asr_text = {
+                        // A panic while the lock was held cannot leave the context half
+                        // used for the next call: the input is set again before each run.
+                        let mut rknn = rknn.lock().unwrap_or_else(PoisonError::into_inner);
+                        rknn.input_set_slice(
+                            0,
+                            &input,
+                            false,
+                            RknnTensorType::Float32,
+                            RknnTensorFormat::NCHW,
+                        )?;
+                        rknn.run()?;
+                        // The output borrows the context, so decode it before unlocking.
+                        let asr_output = rknn.outputs_get::<f32>()?;
+                        self.decode_asr_output(&asr_output)?
+                    };
                     return match parse_line(&asr_text) {
                         Some(vt) => Ok(vt),
                         None => Err(format!("Parse line failed, text is:{}, If u still get empty text, please check your vad config. This model only can infer 9 secs voice.", asr_text).into()),
                     };
                 }
             }
-            return Err("RKNN is enabled but model is not initialized".into());
+            Err("RKNN is enabled but model is not initialized".into())
         } else {
             let seq_len = audio_feats.shape()[0] as i64;
             let candle_pt_asr = self
@@ -609,10 +629,10 @@ impl SenseVoiceSmall {
                 .ok_or_else(|| std::io::Error::other("Candle ASR session is not initialized"))?;
             let (output_data, output_shape) = candle_pt_asr.run(&audio_feats, seq_len, 0, 15)?;
             let asr_text = self.decode_onnx_output(&output_data, &output_shape)?;
-            return match parse_line(&asr_text) {
+            match parse_line(&asr_text) {
                 Some(vt) => Ok(vt),
                 None => Err(format!("Parse line failed, text is:{}", asr_text).into()),
-            };
+            }
         }
     }
 
@@ -715,7 +735,6 @@ impl SenseVoiceSmall {
         // 在 n_vocab 維度（Axis(1)）上取 argmax
         let token_ids: Vec<i32> = output_array
             .axis_iter(Axis(2)) // 沿著 n_seq=171 維度迭代
-            .into_iter()
             .map(|slice| {
                 slice
                     .iter()
@@ -839,10 +858,10 @@ impl SenseVoiceSmall {
     ///
     /// # Example
     ///
-    /// ```
-    /// use sensevoice_rs::SenseVoiceSmall;
+    /// ```no_run
+    /// use sensevoice_rs::{silero_vad::VadConfig, SenseVoiceSmall};
     ///
-    /// let svs = SenseVoiceSmall::init().expect("Failed to initialize");
+    /// let svs = SenseVoiceSmall::init(VadConfig::default()).expect("Failed to initialize");
     /// svs.destroy().expect("Failed to destroy SenseVoiceSmall");
     /// ```
     pub fn destroy(&self) -> Result<(), Box<dyn std::error::Error>> {
@@ -853,6 +872,7 @@ impl SenseVoiceSmall {
     ///
     /// This method constructs the input tensor by combining language embeddings, event/emotion embeddings,
     /// text normalization embeddings, and scaled audio features, then pads or truncates it to match the expected shape.
+    /// It returns the flattened `[1, n_seq, 560]` tensor, ready for `Rknn::input_set_slice`.
     ///
     /// # Arguments
     ///
@@ -862,14 +882,14 @@ impl SenseVoiceSmall {
     ///
     /// # Errors
     ///
-    /// Returns an error if tensor concatenation, padding, or RKNN input setting fails.
+    /// Returns an error if the embedding is missing or tensor concatenation or padding fails.
     #[cfg(feature = "rknpu")]
     fn prepare_rknn_input_advanced(
         &self,
         feats: &Array2<f32>,
         language: usize,
         use_itn: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
         // 提取嵌入向量
         let embedding = self.embedding.as_ref().ok_or("Embedding not loaded")?;
 
@@ -909,18 +929,22 @@ impl SenseVoiceSmall {
         // Ensure contiguous memory and flatten to 1D
         let contiguous_input = input_3d.as_standard_layout(); // Row-major contiguous
         let flattened_input: Vec<f32> = contiguous_input
-            .into_shape_with_order(1 * self.n_seq * 560)? // Flatten to [95760]
+            .into_shape_with_order(self.n_seq * 560)? // Flatten to [95760]
             .to_vec(); // Owned Vec<f32>
 
-        if let Some(rknn) = &self.rknn {
-            rknn.input_set_slice(
-                0, // 根據您的輸入索引設定
-                &flattened_input,
-                false, // 通常設為 false，除非模型需要特殊處理
-                RknnTensorType::Float32,
-                RknnTensorFormat::NCHW,
-            )?;
-        }
-        Ok(())
+        Ok(flattened_input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SenseVoiceSmall;
+
+    /// rknn-rs 0.3 made `Rknn` `!Sync`; the context sits behind a mutex so a
+    /// `SenseVoiceSmall` can still be shared between threads (e.g. in an `Arc`).
+    #[test]
+    fn sensevoice_small_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SenseVoiceSmall>();
     }
 }
